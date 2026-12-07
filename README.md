@@ -230,21 +230,26 @@ make slice M=models/part.stl Q=standard M2=pla
 make mcp
 ```
 
-Подключение к клиенту (Claude Desktop, Cursor, OpenCode, Koda) — блок из
-[`mcp/mcp.json`](mcp/mcp.json):
+Подключение к клиенту (Claude Desktop, Cursor, OpenCode, Koda).
+`setup.sh` генерирует готовый `mcp/mcp.json` с абсолютными путями этой папки —
+достаточно скопировать из него блок `mcpServers` в конфиг клиента.
+
+Вручную (если нужно):
 
 ```json
 {
   "mcpServers": {
     "flashforge-ad5m": {
       "command": "/путь/до/MCP_Adventurer_5M/.tools/node-v26.14.0-darwin-arm64/bin/node",
-      "args": ["/путь/до/MCP_Adventurer_5M/mcp/server.mjs"]
+      "args": ["/путь/до/MCP_Adventurer_5M/mcp/server.mjs"],
+      "env": { "PRINTER_HOST": "10.30.3.185" }
     }
   }
 }
 ```
 
 Пути заменить на фактические после клонирования. `npm install` не нужен.
+Шаблон без путей — `mcp/mcp.example.json`.
 
 ---
 
@@ -266,7 +271,9 @@ MCP_Adventurer_5M/
 │   ├── slicer.py        обёртка Flash Studio CLI
 │   └── panel.py         веб-панель
 ├── web/                 интерфейс панели (без сборки)
-├── mcp/                 MCP-сервер + конфиг
+├── mcp/                 MCP-сервер + шаблон конфига
+│   ├── server.mjs       10 инструментов, без npm-зависимостей
+│   └── mcp.example.json шаблон (mcp.json генерирует setup.sh)
 ├── skills/              навыки для агентов
 │   ├── ad5m-control/    управление принтером
 │   └── ad5m-slicing/    слайсинг и материалы

@@ -1,0 +1,12 @@
+{
+  "_comment": "Шаблон. setup.sh перезаписывает этот файл абсолютными путями. Для ручной настройки замените __PROJECT_ROOT__ и __NODE_BIN__ на реальные пути.",
+  "mcpServers": {
+    "flashforge-ad5m": {
+      "command": "__NODE_BIN__",
+      "args": ["__PROJECT_ROOT__/mcp/server.mjs"],
+      "env": {
+        "PRINTER_HOST": "10.30.3.185"
+      }
+    }
+  }
+}

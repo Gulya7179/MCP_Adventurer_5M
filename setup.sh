@@ -184,6 +184,23 @@ else
   warn "укажите свой IP в config.json, если принтер не 10.30.3.185"
 fi
 
+# mcp.json содержит абсолютные пути, поэтому генерируется на месте.
+cat > mcp/mcp.json <<MCPEOF
+{
+  "_comment": "Сгенерировано setup.sh. Пути привязаны к этой папке.",
+  "mcpServers": {
+    "flashforge-ad5m": {
+      "command": "$NODE_BIN",
+      "args": ["$ROOT/mcp/server.mjs"],
+      "env": {
+        "PRINTER_HOST": "$(.venv/bin/python -c "import json;print(json.load(open('config.json'))['host'])")"
+      }
+    }
+  }
+}
+MCPEOF
+ok "mcp/mcp.json обновлён под этот путь"
+
 # --- 6. Проверка связи -----------------------------------------------------
 
 step "Проверка принтера"

@@ -20,6 +20,7 @@ models/*.obj
 
 # Конфиг с секретами — у каждого свой
 config.json
+mcp/mcp.json
 
 # macOS
 .DS_Store
