@@ -121,19 +121,20 @@ const TOOLS = [
   {
     name: "printer_upload",
     description:
-      "Загрузить готовый G-code на принтер по локальной сети. Требует LAN-only режим " +
-      "и CheckCode в config.json. По умолчанию печать НЕ запускается.",
+      "Загрузить готовый G-code на принтер по локальной сети (TCP 8899, M28/M29). " +
+      "LAN-only режим и CheckCode не нужны. По умолчанию печать НЕ запускается.",
     inputSchema: {
       type: "object",
       properties: {
         file: { type: "string", description: "Путь к G-code" },
+        remote: { type: "string", description: "Имя файла на принтере" },
         print_now: {
           type: "boolean",
           description: "Сразу начать печать после загрузки (по умолчанию false)",
         },
         leveling: {
           type: "boolean",
-          description: "Выравнивать стол перед печатью (по умолчанию true)",
+          description: "Выравнивать стол перед печатью (только HTTP-режим)",
         },
       },
       required: ["file"],
@@ -142,12 +143,14 @@ const TOOLS = [
   },
   {
     name: "printer_print",
-    description: "Запустить печать файла, который уже лежит в памяти принтера.",
+    description:
+      "Запустить печать файла, который уже лежит в памяти принтера (TCP 8899, M23/M24). " +
+      "LAN-only не требуется. Физическое действие — запускать осознанно.",
     inputSchema: {
       type: "object",
       properties: {
-        file: { type: "string", description: "Имя файла на принтере" },
-        leveling: { type: "boolean", description: "Выравнивать стол (по умолчанию true)" },
+        file: { type: "string", description: "Имя файла или путь, например /data/model.gcode" },
+        leveling: { type: "boolean", description: "Выравнивать стол (только HTTP-режим)" },
       },
       required: ["file"],
       additionalProperties: false,
@@ -196,6 +199,7 @@ async function callTool(name, args = {}) {
     }
     case "printer_upload": {
       const cmd = ["upload", args.file];
+      if (args.remote) cmd.push("--remote", args.remote);
       if (args.print_now) cmd.push("--print-now");
       if (args.leveling === false) cmd.push("--no-leveling");
       return runFfp(cmd);

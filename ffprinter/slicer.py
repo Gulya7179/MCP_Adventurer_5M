@@ -7,24 +7,54 @@ Flash Studio — форк OrcaSlicer с профилями FlashForge. CLI-би�
         --load-settings "process.json;machine.json" \
         --load-filaments "filament.json" model.stl
 
-Важно: CLI не разворачивает ``inherits`` в профилях филамента, поэтому
-подходят только «самодостаточные» профили (например Flashforge Generic PLA.json).
-Профили вида ``Flashforge PLA Basic @FF AD5M 0.25 nozzle.json`` падают с
-ошибкой "unknown config type". Список рабочих профилей — в PROFILES ниже.
+Две особенности CLI, проверенные на практике:
+
+1. ``inherits`` в профиле **филамента** не разворачивается — подходят только
+   самодостаточные файлы вроде ``Flashforge Generic PLA.json``. Профили вида
+   ``Flashforge PLA Basic @FF AD5M 0.25 nozzle.json`` падают с ошибкой
+   "unknown config type".
+2. ``--load-settings`` принимает ровно один process-профиль. Второй файл того
+   же типа вызывает "duplicate process config file". Поэтому переопределения
+   вливаются в базовый профиль программно, а результат пишется во временный
+   файл.
+
+Отсюда — генерация пресетов в :func:`_presets`: базовый профиль качества плюс
+поправки на адгезию. Это надёжнее, чем держать в репозитории неполные JSON:
+шаблон без ``inherits`` и без ключей вроде ``compatible_printers`` слайсер
+отвергает как "process not compatible with printer".
 """
 
 from __future__ import annotations
 
-import os
+import json
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
 
 DEFAULT_APP = Path("/Applications/Flash Studio.app")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# Температура стола для текстурированной PEI-пластины. Заводской профиль PLA
+# ставит 45 °C — при такой температуре PLA к PEI не прилипает и его сносит
+# соплом на первом слое. Проверено: 60 °C + браим 5 мм держат мёртво.
+BED_TEMPERATURE: Dict[str, int] = {
+    "pla": 60,
+    "petg": 75,
+    "abs": 100,
+    "asa": 100,
+    "tpu": 50,
+}
+
+# Браим вокруг модели. Для гибкого пластика уже, чтобы легче снимать.
+BRIM_WIDTH: Dict[str, int] = {"tpu": 3}
+
+DEFAULT_BRIM = 5
+# Обдув детали включается не сразу: первые слои должны схватиться со столом.
+FAN_OFF_LAYERS = 3
 
 
 class SliceError(RuntimeError):
@@ -84,6 +114,67 @@ def available_profiles(app: str | Path = DEFAULT_APP) -> Dict[str, List[str]]:
     return result
 
 
+def _presets(
+    process: Path,
+    filament: Path,
+    material: str,
+    work_dir: Path,
+) -> tuple[Path, Path]:
+    """Собирает process- и filament-профиль с поправками на адгезию.
+
+    Базовый process-профиль Flash Studio содержит только отличия от
+    ``fdm_process_flashforge_*``, поэтому ключ ``inherits`` сохраняем — иначе
+    слайсер не знает значений по умолчанию и отказывается резать.
+    """
+    bed = BED_TEMPERATURE.get(material, 60)
+    brim = BRIM_WIDTH.get(material, DEFAULT_BRIM)
+
+    proc_data = json.loads(process.read_text(encoding="utf-8"))
+    proc_data.update(
+        {
+            "name": f"{proc_data.get('name', 'process')} + adhesion",
+            "from": "user",
+            "instantiation": "true",
+            "curr_bed_type": "Textured PEI Plate",
+            "first_layer_bed_temperature": str(bed),
+            "bed_temperature": str(bed),
+            "first_layer_speed": "20",
+            "initial_layer_infill_speed": "40",
+            "brim_type": "outer_only",
+            "brim_width": str(brim),
+            "close_fan_the_first_x_layers": str(FAN_OFF_LAYERS),
+            "fan_min_speed": "30",
+            "slow_down_layer_time": "10",
+        }
+    )
+    proc_path = work_dir / "process.json"
+    proc_path.write_text(json.dumps(proc_data, ensure_ascii=False), encoding="utf-8")
+
+    fil_data = json.loads(filament.read_text(encoding="utf-8"))
+    # Профиль филамента в CLI обязан быть самодостаточным: ``inherits``
+    # остаётся, но переопределения ниже должны покрывать все типы пластин.
+    for key in (
+        "textured_plate_temp",
+        "textured_plate_temp_initial_layer",
+        "hot_plate_temp",
+        "hot_plate_temp_initial_layer",
+        "cool_plate_temp",
+        "cool_plate_temp_initial_layer",
+        "eng_plate_temp",
+        "eng_plate_temp_initial_layer",
+    ):
+        fil_data[key] = [str(bed)]
+    fil_data["name"] = f"{fil_data.get('name', 'filament')} {bed}C"
+    fil_data["from"] = "user"
+    fil_data["instantiation"] = "true"
+    fil_data["close_fan_the_first_x_layers"] = [str(FAN_OFF_LAYERS)]
+    fil_data["fan_min_speed"] = ["30"]
+    fil_path = work_dir / "filament.json"
+    fil_path.write_text(json.dumps(fil_data, ensure_ascii=False), encoding="utf-8")
+
+    return proc_path, fil_path
+
+
 def _parse_header(gcode: Path) -> Dict[str, str]:
     """Метаданные лежат в заголовке и в CONFIG_BLOCK, поэтому читаем оба блока."""
     meta: Dict[str, str] = {}
@@ -136,24 +227,41 @@ def slice_model(
 
     out_path = Path(out_dir).resolve()
     out_path.mkdir(parents=True, exist_ok=True)
-    before = {p.name for p in out_path.glob("*.gcode")}
+    # Слайсер всегда пишет plate_N.gcode, поэтому сравниваем время записи,
+    # а не имена: повторный запуск перезаписывает тот же файл.
+    before = {p: p.stat().st_mtime for p in out_path.glob("*.gcode")}
 
-    cmd = [
-        str(binary),
-        "--slice", "0",
-        "--outputdir", str(out_path),
-        "--load-settings", f"{process};{machine}",
-        "--load-filaments", str(filament),
-        str(model_path),
+    with tempfile.TemporaryDirectory(prefix="ffp-slice-") as tmp:
+        proc_path, fil_path = _presets(process, filament, material, Path(tmp))
+        cmd = [
+            str(binary),
+            "--slice", "0",
+            "--outputdir", str(out_path),
+            "--load-settings", f"{proc_path};{machine}",
+            "--load-filaments", str(fil_path),
+            str(model_path),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+    created = [
+        p for p in out_path.glob("*.gcode")
+        if p not in before or p.stat().st_mtime > before[p]
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    created = [p for p in out_path.glob("*.gcode") if p.name not in before]
     if not created:
         detail = (proc.stdout or "") + (proc.stderr or "")
         raise SliceError(f"слайсинг не дал результата:\n{detail.strip()[-800:]}")
 
     gcode = max(created, key=lambda p: p.stat().st_mtime)
     meta = _parse_header(gcode)
+
+    # Слайсер пишет безличное plate_1.gcode и перезаписывает его при каждом
+    # запуске. Сохраняем результат под именем модели, чтобы G-code не терялся
+    # и имя файла на принтере было понятным.
+    named = out_path / f"{model_path.stem}.gcode"
+    if named.resolve() != gcode.resolve():
+        shutil.copyfile(gcode, named)
+        gcode = named
+
     return SliceResult(
         gcode=gcode,
         layers=int(meta.get("layers", 0) or 0),

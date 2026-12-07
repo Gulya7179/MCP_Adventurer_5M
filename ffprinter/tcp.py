@@ -11,6 +11,7 @@ import re
 import socket
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 SESSION_OPEN = "M601 S1"
@@ -230,6 +231,45 @@ class TcpClient:
         """M662: PNG-превью файла (собственный заголовок 0xa2a22a2a)."""
         resp = self.execute(f"M662 {path}", wait=0.6)
         return extract_png(resp.raw)
+
+    # --- загрузка и печать -------------------------------------------------
+
+    def upload_gcode(self, source: Path, remote_name: Optional[str] = None) -> str:
+        """Загрузка G-code по TCP: ``M28`` → raw-байты → ``M29``.
+
+        Работает без LAN-only и CheckCode, в отличие от HTTP /uploadGcode.
+        Путь в команде указывается как ``0:/user/<имя>``, но принтер сохраняет
+        файл в ``/data/`` — это и есть реальный путь для ``M23``.
+        Возвращает путь файла на принтере.
+        """
+        if self._sock is None:
+            raise TcpError("соединение не открыто")
+        data = Path(source).read_bytes()
+        name = remote_name or Path(source).name
+        resp = self.execute(f"M28 {len(data)} 0:/user/{name}", wait=0.3)
+        if not resp.ok:
+            raise TcpError(f"M28 отклонён: {resp.text.strip()}")
+
+        # Тело файла идёт без префикса ``~`` и без экранирования — ровно size байт.
+        sent = 0
+        while sent < len(data):
+            chunk = data[sent : sent + 4096]
+            self._sock.sendall(chunk)
+            sent += len(chunk)
+
+        resp = self.execute("M29", wait=0.5)
+        if "Done saving file" not in resp.text and not resp.ok:
+            raise TcpError(f"M29 отклонён: {resp.text.strip()}")
+        return f"/data/{name}"
+
+    def start_print(self, path: str) -> TcpResponse:
+        """Выбор файла (``M23``) и старт печати (``M24``)."""
+        if not path.startswith("/"):
+            path = f"/data/{path}"
+        selected = self.execute(f"M23 {path}", wait=0.3)
+        if "File selected" not in selected.text:
+            raise TcpError(f"M23: файл не выбран — {selected.text.strip()}")
+        return self.execute("M24", wait=0.3)
 
     # --- безопасное управление --------------------------------------------
 

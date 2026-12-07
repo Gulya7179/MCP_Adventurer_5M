@@ -22,10 +22,29 @@ description: Управление 3D-принтером FlashForge Adventurer 5M
 
 1. **TCP 8899** — текстовый G/M-code протокол, работает всегда, без авторизации.
    Нужна сессия: `~M601 S1` в начале, `~M602` в конце.
+   Через него работает **всё главное**: статус, файлы, **загрузка и печать**.
 2. **HTTP 8898** — REST API (JSON), требует `serialNumber` + `checkCode` и
    **включённый LAN-only режим**. В облачном режиме отвечает `{"code":-2,"message":"Lan mode error"}`.
+   Нужен только для `/detail` (свободное место) и паузы/отмены.
 3. **HTTP 8080** — MJPEG-камера, `http://<ip>:8080/?action=stream`.
    Эндпоинта `?action=snapshot` на прошивке 3.1.5 нет — кадр берётся из потока.
+
+## Загрузка и печать по TCP (главный факт)
+
+LAN-only и CheckCode для печати **не нужны**. Проверено на железе:
+
+```
+~M28 <размер> 0:/user/<имя>   → ok
+<сырые байты файла, ровно <размер>, без префикса ~>
+~M29                          → Done saving file.
+~M23 /data/<имя>              → File selected
+~M24                          → BUILDING_FROM_SD
+```
+
+- Тело файла идёт **без** `~`; размер в `M28` должен точно совпасть.
+- Принтер сохраняет файл в `/data/`, хотя в `M28` указано `0:/user/`.
+- В `M23` передавать `/data/<имя>`.
+- После `M28` пауза ~0.3 с, после `M29` — ~0.5 с.
 
 ## Инструменты проекта
 
@@ -38,9 +57,9 @@ description: Управление 3D-принтером FlashForge Adventurer 5M
 ./ffp status                # статус, температуры, прогресс, камера
 ./ffp files                 # список файлов на принтере
 ./ffp slice model.stl -q standard -m pla   # нарезать
-./ffp upload out.gcode      # загрузить (требует LAN-only + CheckCode)
-./ffp print file.gcode      # начать печать файла с принтера
-./ffp job pause|continue|cancel
+./ffp upload out.gcode      # загрузить по TCP (без LAN-only)
+./ffp print file.gcode      # начать печать файла с принтера по TCP
+./ffp job pause|continue|cancel            # через HTTP
 ./ffp light on|off
 ./ffp camera -o frame.jpg   # снимок
 ./ffp watch                 # потоковый мониторинг
@@ -57,9 +76,7 @@ MCP-сервер: `mcp/server.mjs` (10 инструментов, stdio JSON-RPC)
 - **Свободное место** по TCP не отдаётся. Есть только `remainingDiskSpace` в
   `/detail` (HTTP 8898, нужен LAN-only).
 - **Удаление файлов** не документировано ни в TCP, ни в HTTP API 5M.
-  Не придумывать команду — проверять на hardware, а до этого удалять через экран принтера.
-- **Загрузка** — только HTTP `/uploadGcode` (multipart, авторизация в заголовках,
-  `printNow: "true"/"false"` строчными буквами). TCP M28/M29 — legacy, для 5M не использовать.
+  Не придумывать команду — удалять через экран принтера.
 - **Слайсинг** — только через CLI Flash Studio. Профили с `inherits` CLI не разворачивает,
   поэтому годятся самодостаточные: `Flashforge Generic PLA.json` и т.п.
 
@@ -78,9 +95,14 @@ MCP-сервер: `mcp/server.mjs` (10 инструментов, stdio JSON-RPC)
 **Напечатать модель:**
 ```bash
 ./ffp slice models/part.stl -m pla -q standard
-./ffp upload output/plate_1.gcode          # только загрузка
-./ffp print plate_1.gcode                  # запуск по команде пользователя
+./ffp upload output/part.gcode             # только загрузка, по TCP
+./ffp print part.gcode                     # запуск по команде пользователя
 ```
+
+**Первый слой не липнет / пластик намотался на сопло:** проверить в G-code
+`first_layer_bed_temperature` (должно быть 60 для PLA) и `brim_width` (5).
+Слайсер проекта подмешивает это сам; если файл старый — переслайсить.
+Протереть пластину спиртом.
 
 **Посмотреть, что происходит:** `./ffp camera -o /tmp/frame.jpg` и открыть файл.
 

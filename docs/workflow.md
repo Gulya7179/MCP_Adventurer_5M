@@ -6,10 +6,10 @@
 модель (.stl/.3mf/.obj)
       │  ./ffp slice
       ▼
-output/plate_1.gcode
-      │  ./ffp upload            (нужен LAN-only + CheckCode)
+output/<имя_модели>.gcode
+      │  ./ffp upload            (TCP 8899, без LAN-only)
       ▼
-память принтера
+/data/<имя>.gcode в памяти принтера
       │  ./ffp print             (запуск по вашей команде)
       ▼
 печать → ./ffp watch / ./ffp camera
@@ -25,6 +25,11 @@ output/plate_1.gcode
   Экспорт: `File → Export → Stl (.stl)`.
 - **FreeCAD** — точные инженерные детали, параметрические модели.
   Экспорт: выделить тело → `File → Export → STL`.
+
+Модель строится в координатах стола. **Центр стола AD5M — это (0, 0)**,
+а не (110, 110): область печати задана от −110 до +110 по X и Y. Если
+поставить модель в (110, 110), слайсер всё равно перенесёт её в центр,
+и в G-code появятся отрицательные координаты — это нормально.
 
 Проверить модель без печати:
 ```bash
@@ -44,45 +49,83 @@ output/plate_1.gcode
 | `-n` | сопло | `0.25` · `0.4` (штатное) · `0.6` · `0.8` |
 | `-o` | папка | по умолчанию `output/` |
 
-Результат — `output/plate_1.gcode`. В консоли печатается число слоёв,
-оценка времени и модель принтера.
+Результат — `output/<имя_модели>.gcode` (слайсер пишет `plate_1.gcode` и
+перезаписывает его при каждом запуске, поэтому библиотека сразу копирует
+файл под именем модели). В консоли печатается число слоёв, оценка времени
+и модель принтера.
 
-Проверить файл вручную:
+### Поправки на адгезию
+
+`ffprinter/slicer.py` вливает в базовый профиль качества свои значения:
+
+| Параметр | Заводское | В проекте | Зачем |
+|---|---|---|---|
+| Температура стола | 45 °C | **60 °C** (PLA) | на PEI при 45 °C PLA не липнет |
+| Браим | нет (`brim_width=0`) | **5 мм** | площадь сцепления на первом слое |
+| Обдув детали | со 2-го слоя, 100 % | **с 4-го слоя**, от 30 % | ранний обдув отрывает первый слой |
+| Скорость первого слоя | 30 мм/с | **20 мм/с** | успевает прилипнуть |
+
+Температуры стола по материалам: PLA 60, PETG 75, ABS/ASA 100, TPU 50
+(TPU — браим 3 мм, чтобы легче снимать).
+
+Проверить, что поправки применились:
 ```bash
-grep -m1 "printer_model" output/plate_1.gcode       # Flashforge Adventurer 5M
-grep -m1 "nozzle_diameter" output/plate_1.gcode     # 0.4
-grep -m1 "estimated printing time" output/plate_1.gcode
+grep -m1 "first_layer_bed_temperature" output/part.gcode   # 60
+grep -m1 "brim_width" output/part.gcode                    # 5
+grep -m1 "close_fan_the_first_x_layers" output/part.gcode  # 3
+grep -m1 "M190" output/part.gcode                          # M190 S60
+```
+
+Проверить файл целиком:
+```bash
+grep -m1 "printer_model" output/part.gcode       # Flashforge Adventurer 5M
+grep -m1 "nozzle_diameter" output/part.gcode     # 0.4
+grep -m1 "estimated printing time" output/part.gcode
 ```
 
 ## 3. Загрузка на принтер
 
-Требуется LAN-only режим (`docs/lan-mode.md`).
+LAN-only и CheckCode **не нужны** — загрузка идёт по TCP 8899:
 
 ```bash
-./ffp upload output/plate_1.gcode
+./ffp upload output/part.gcode
 ```
+
+Внутри: `M28 <размер> 0:/user/<имя>` → сырые байты файла → `M29`.
+Принтер отвечает `Done saving file.` и кладёт файл в `/data/<имя>`
+(хотя в команде путь указан как `0:/user/`).
 
 Файл попадает в память принтера, печать **не** начинается.
 Проверить: `./ffp files`.
+
+Своё имя файла на принтере:
+```bash
+./ffp upload output/part.gcode --remote bracket_v2.gcode
+```
 
 Одной командой «нарезать и загрузить»:
 ```bash
 ./ffp slice models/part.stl --send
 ```
 
+Если TCP недоступен, можно пойти через HTTP (нужен LAN-only + CheckCode):
+```bash
+./ffp upload output/part.gcode --http
+```
+
 ## 4. Запуск печати
 
 ```bash
-./ffp print plate_1.gcode
+./ffp print part.gcode
 ```
 
-По умолчанию включено выравнивание стола (`levelingBeforePrint: true`) —
-принтер сам прогреет сопло, проверит стол и начнёт печать.
+Внутри: `M23 /data/part.gcode` → `File selected` → `M24` →
+`MachineStatus: BUILDING_FROM_SD`. Путь можно указывать полностью:
+`./ffp print /data/part.gcode`.
 
-Отключить выравнивание (быстрее, но риск плохого первого слоя):
-```bash
-./ffp print plate_1.gcode --no-leveling
-```
+Выравнивание стола выполняет сам G-code: стартовый блок профиля машины
+содержит `M190 S<стол>`, `M109 S<сопло>` и прогревочные проходы. Отдельный
+флаг `--no-leveling` действует только в HTTP-режиме.
 
 ## 5. Наблюдение
 
@@ -95,6 +138,9 @@ grep -m1 "estimated printing time" output/plate_1.gcode
 `./ffp watch` обновляет строку каждые 2 секунды: состояние, температуры,
 процент и номер слоя.
 
+Камера снимает область вокруг сопла. Пока печать идёт, кадр может показывать
+только край стола — это нормально: смотреть лучше после `./ffp light on`.
+
 ## 6. Управление печатью
 
 ```bash
@@ -103,9 +149,12 @@ grep -m1 "estimated printing time" output/plate_1.gcode
 ./ffp job cancel      # отмена
 ```
 
-После отмены через TCP принтер может остаться в состоянии с диалогом на
-экране. Через HTTP это снимается командой `stateCtrl_cmd` с
-`action: setClearPlatform`; через TCP — только подтверждением на экране.
+Эти команды требуют HTTP API (LAN-only + CheckCode). Через TCP пауза и отмена
+не документированы для 5M.
+
+После отмены принтер может остаться с диалогом на экране. Через HTTP это
+снимается командой `stateCtrl_cmd` с `action: setClearPlatform`; иначе —
+подтверждением на экране принтера.
 
 ## Типовой сценарий целиком
 
@@ -115,11 +164,11 @@ grep -m1 "estimated printing time" output/plate_1.gcode
 ./ffp slice models/bracket.stl -q standard -m petg
 
 # отправка
-./ffp upload output/plate_1.gcode
+./ffp upload output/bracket.gcode
 ./ffp files
 
 # печать (только по вашему решению)
-./ffp print plate_1.gcode
+./ffp print bracket.gcode
 
 # наблюдение
 ./ffp watch
@@ -131,3 +180,6 @@ grep -m1 "estimated printing time" output/plate_1.gcode
 - `print` и `job` меняют физическое состояние — запускать только осознанно.
 - Перед печатью проверить: стол чистый, пластина PEI на месте, филамент
   заправлен, сопло нужного диаметра.
+- Первый слой — самый важный. Если он не прилип, дальнейшая печать бессмысленна:
+  сопло сносит пластик и он наматывается на сопло. Остановить и проверить
+  температуру стола, чистоту пластины и браим.

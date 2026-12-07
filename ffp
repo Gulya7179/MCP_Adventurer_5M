@@ -156,15 +156,31 @@ def cmd_set_code(args: argparse.Namespace) -> int:
 
 def cmd_upload(args: argparse.Namespace) -> int:
     cfg = config.load()
-    if not cfg.check_code:
-        print("Загрузка требует HTTP API: нужен LAN-only режим и CheckCode.")
-        print("См. docs/lan-mode.md")
-        return 2
     src = Path(args.file)
     if not src.is_file():
         print(f"Файл не найден: {src}")
         return 1
     print(f"Загрузка {src.name} ({human_bytes(src.stat().st_size)})…")
+
+    # TCP 8899 работает без LAN-only и CheckCode — это основной путь.
+    if not args.http:
+        try:
+            with TcpClient(cfg.host, cfg.tcp_port) as tcp:
+                remote = tcp.upload_gcode(src, args.remote)
+                print(f"Загружено по TCP: {remote}")
+                if args.print_now:
+                    tcp.start_print(remote)
+                    print("Печать запущена")
+                return 0
+        except (TcpError, OSError) as exc:
+            print(f"TCP-загрузка не удалась: {exc}")
+            if not cfg.check_code:
+                return 1
+            print("Пробую HTTP API…")
+
+    if not cfg.check_code:
+        print("HTTP API требует LAN-only режим и CheckCode. См. docs/lan-mode.md")
+        return 2
     api = HttpClient(cfg.host, cfg.serial, cfg.check_code, cfg.http_port)
     try:
         result = api.upload_gcode(src, print_now=args.print_now, leveling=not args.no_leveling)
@@ -183,8 +199,22 @@ def cmd_upload(args: argparse.Namespace) -> int:
 
 def cmd_print(args: argparse.Namespace) -> int:
     cfg = config.load()
+
+    # M23/M24 работают без LAN-only; путь на принтере — /data/<имя>.
+    if not args.http:
+        try:
+            with TcpClient(cfg.host, cfg.tcp_port) as tcp:
+                tcp.start_print(args.file)
+                print(f"Печать запущена: {args.file}")
+                return 0
+        except (TcpError, OSError) as exc:
+            print(f"TCP-запуск не удался: {exc}")
+            if not cfg.check_code:
+                return 1
+            print("Пробую HTTP API…")
+
     if not cfg.check_code:
-        print("Запуск печати требует HTTP API (LAN-only + CheckCode).")
+        print("Запуск печати через HTTP требует LAN-only + CheckCode.")
         return 2
     api = HttpClient(cfg.host, cfg.serial, cfg.check_code, cfg.http_port)
     try:
@@ -283,7 +313,9 @@ def cmd_slice(args: argparse.Namespace) -> int:
     if args.send:
         return cmd_upload(argparse.Namespace(
             file=str(result.gcode),
+            remote=None,
             print_now=args.print_now,
+            http=False,
             no_leveling=False,
         ))
     return 0
@@ -339,14 +371,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("code")
     p.set_defaults(func=cmd_set_code)
 
-    p = sub.add_parser("upload", help="загрузить файл на принтер")
+    p = sub.add_parser("upload", help="загрузить файл на принтер (TCP, без LAN-only)")
     p.add_argument("file")
+    p.add_argument("--remote", help="имя файла на принтере")
     p.add_argument("--print-now", action="store_true", help="сразу начать печать")
-    p.add_argument("--no-leveling", action="store_true", help="без выравнивания стола")
+    p.add_argument("--http", action="store_true", help="только HTTP API (LAN-only + CheckCode)")
+    p.add_argument("--no-leveling", action="store_true", help="без выравнивания стола (HTTP)")
     p.set_defaults(func=cmd_upload)
 
     p = sub.add_parser("print", help="напечатать файл, уже лежащий на принтере")
-    p.add_argument("file")
+    p.add_argument("file", help="имя файла или путь, например /data/model.gcode")
+    p.add_argument("--http", action="store_true", help="только HTTP API (LAN-only + CheckCode)")
     p.add_argument("--no-leveling", action="store_true")
     p.set_defaults(func=cmd_print)
 
