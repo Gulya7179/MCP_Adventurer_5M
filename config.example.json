@@ -1,0 +1,11 @@
+{
+  "_comment": "Скопируйте в config.json и укажите свой IP. CheckCode появится после включения LAN-only на принтере.",
+  "host": "10.30.3.185",
+  "serial": "SNMQLE9300429",
+  "check_code": "",
+  "tcp_port": 8899,
+  "http_port": 8898,
+  "camera_port": 8080,
+  "timeout": 5.0,
+  "name": "FlashForge Adventurer 5M"
+}

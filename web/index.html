@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AD5M — панель управления</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="dot" id="conn-dot"></span>
+    <h1>Adventurer 5M</h1>
+    <span class="host" id="host-label">—</span>
+  </div>
+  <div class="state" id="state-badge">—</div>
+</header>
+
+<main>
+  <section class="card camera-card">
+    <div class="card-head">
+      <h2>Камера</h2>
+      <button id="cam-toggle" class="ghost">Пауза</button>
+    </div>
+    <div class="cam-wrap">
+      <img id="cam" alt="Кадр с камеры принтера">
+      <div class="cam-placeholder" id="cam-placeholder">Камера недоступна</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Температуры</h2>
+    <div class="temps">
+      <div class="temp">
+        <div class="temp-label">Сопло</div>
+        <div class="temp-value"><span id="nozzle-cur">—</span><small>°C</small></div>
+        <div class="temp-target">цель <span id="nozzle-tgt">—</span>°C</div>
+      </div>
+      <div class="temp">
+        <div class="temp-label">Стол</div>
+        <div class="temp-value"><span id="bed-cur">—</span><small>°C</small></div>
+        <div class="temp-target">цель <span id="bed-tgt">—</span>°C</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Печать</h2>
+    <div class="progress-row">
+      <div class="progress"><div class="bar" id="bar"></div></div>
+      <span class="pct" id="pct">0%</span>
+    </div>
+    <dl class="meta">
+      <dt>Файл</dt><dd id="cur-file">—</dd>
+      <dt>Слой</dt><dd id="cur-layer">—</dd>
+      <dt>Прошивка</dt><dd id="firmware">—</dd>
+      <dt>Серийный номер</dt><dd id="serial">—</dd>
+    </dl>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Файлы на принтере</h2>
+      <span class="count" id="file-count">0</span>
+    </div>
+    <ul class="files" id="files"></ul>
+  </section>
+</main>
+
+<footer>
+  <span id="updated">обновлено —</span>
+  <span class="hint">Панель работает локально, данные идут напрямую с принтера по TCP 8899</span>
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+{
+  "_comment": "Конфигурация MCP для клиентов (Claude Desktop, Cursor, Koda, OpenCode). Скопируйте блок mcpServers в свой конфиг.",
+  "mcpServers": {
+    "flashforge-ad5m": {
+      "command": "/Users/gulya7179mail.ru/Documents/printer/.tools/node-v26.14.0-darwin-arm64/bin/node",
+      "args": ["/Users/gulya7179mail.ru/Documents/printer/mcp/server.mjs"],
+      "env": {
+        "PRINTER_HOST": "10.30.3.185"
+      }
+    }
+  }
+}

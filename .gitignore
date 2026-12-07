@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Локальные инструменты (ставятся скриптом setup.sh)
+.tools/
+
+# Рабочие файлы
+tmp/
+output/*.gcode
+output/*.jpg
+output/*.png
+models/*.stl
+models/*.3mf
+models/*.obj
+!models/.gitkeep
+!models/test_cube.stl
+
+# Конфиг с секретами — у каждого свой
+config.json
+
+# macOS
+.DS_Store
+._*
+
+# Редакторы
+.vscode/
+.idea/
+*.swp

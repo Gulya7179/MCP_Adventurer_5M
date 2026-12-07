@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""ffp — CLI управления FlashForge Adventurer 5M по локальной сети.
+
+Примеры:
+    ./ffp status              статус, температуры, прогресс
+    ./ffp files               список файлов на принтере
+    ./ffp upload model.gcode  загрузка файла (без запуска печати)
+    ./ffp print model.gcode   запуск печати файла с принтера
+    ./ffp camera -o frame.jpg снимок с камеры
+    ./ffp watch               потоковый мониторинг
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ffprinter import camera, config, discovery  # noqa: E402
+from ffprinter.http_api import HttpClient, HttpApiError  # noqa: E402
+from ffprinter.tcp import TcpClient, TcpError  # noqa: E402
+
+
+# --- вспомогательное форматирование ---------------------------------------
+
+
+def fmt_temp(pair) -> str:
+    if not pair:
+        return "—"
+    cur, tgt = pair
+    return f"{cur:.1f}°C" + (f" → {tgt:.0f}°C" if tgt > 0 else "")
+
+
+def human_bytes(size: int) -> str:
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if size < 1024:
+            return f"{size:.0f} {unit}"
+        size /= 1024
+    return f"{size:.1f} ТБ"
+
+
+def human_time(seconds: float) -> str:
+    seconds = int(seconds)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}ч {m:02d}м"
+    if m:
+        return f"{m}м {s:02d}с"
+    return f"{s}с"
+
+
+# --- команды ---------------------------------------------------------------
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    print("UDP-broadcast на 48899…")
+    found = discovery.udp_discover(timeout=3.0)
+    for p in found:
+        print("  ", p)
+    if not found:
+        print("   ответов нет, перехожу к сканированию подсети")
+    net = discovery.local_network()
+    print(f"Сканирование {net}…" if net else "Подсеть не определена")
+    scanned = discovery.scan(net)
+    if not scanned:
+        print("Принтер не найден")
+        return 1
+    for p in scanned:
+        print("  ", p)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    with TcpClient(cfg.host, cfg.tcp_port, cfg.timeout) as client:
+        info = client.firmware_info()
+        status = client.machine_status()
+        temps = client.temperatures()
+        progress = client.job_progress()
+
+    print(f"Принтер:   {info.get('Machine Type', '?')}")
+    print(f"Имя:       {info.get('Machine Name', '?')}")
+    print(f"Прошивка:  {info.get('Firmware', '?')}")
+    print(f"Серийный:  {info.get('SN', '?')}")
+    print(f"Адрес:     {cfg.host}")
+    print()
+    print(f"Состояние: {status.get('MachineStatus', '?')}")
+    print(f"Сопло:     {fmt_temp(temps.get('nozzle'))}")
+    print(f"Стол:      {fmt_temp(temps.get('bed'))}")
+    if progress.get("total_layers"):
+        print(
+            f"Печать:    {progress['percent']:.1f}% "
+            f"(слой {progress['layer']}/{progress['total_layers']})"
+        )
+    else:
+        print("Печать:    не идёт")
+
+    cam_ok = camera.available(cfg.host, cfg.camera_port, 1.0)
+    print(f"Камера:    {'доступна' if cam_ok else 'недоступна'}")
+
+    if args.json:
+        print()
+        print(json.dumps({"info": info, "status": status, "temps": temps}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_files(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    with TcpClient(cfg.host, cfg.tcp_port, cfg.timeout) as client:
+        files = client.list_files()
+    if not files:
+        print("Файлов на принтере нет")
+        return 0
+    print(f"Файлов: {len(files)}")
+    for f in files:
+        print(f"  {f.path}")
+    return 0
+
+
+def cmd_http_status(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    if not cfg.check_code:
+        print("CheckCode не задан. Включите LAN-only режим и укажите код в config.json")
+        print("или выполните: ./ffp set-code <код>")
+        return 2
+    api = HttpClient(cfg.host, cfg.serial, cfg.check_code, cfg.http_port)
+    try:
+        result = api.detail()
+    except HttpApiError as exc:
+        print(f"Ошибка: {exc}")
+        return 1
+    if result.lan_mode_blocked:
+        print("HTTP API заблокирован: принтер в облачном режиме.")
+        print("Включите LAN-only режим на экране принтера (см. docs/lan-mode.md)")
+        return 2
+    if not result.ok:
+        print(f"Ошибка API: {result.code} {result.message}")
+        return 1
+    detail = result.payload.get("detail", {})
+    print(json.dumps(detail, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_set_code(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    cfg.check_code = args.code
+    path = config.save(cfg)
+    print(f"CheckCode сохранён в {path}")
+    return 0
+
+
+def cmd_upload(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    if not cfg.check_code:
+        print("Загрузка требует HTTP API: нужен LAN-only режим и CheckCode.")
+        print("См. docs/lan-mode.md")
+        return 2
+    src = Path(args.file)
+    if not src.is_file():
+        print(f"Файл не найден: {src}")
+        return 1
+    print(f"Загрузка {src.name} ({human_bytes(src.stat().st_size)})…")
+    api = HttpClient(cfg.host, cfg.serial, cfg.check_code, cfg.http_port)
+    try:
+        result = api.upload_gcode(src, print_now=args.print_now, leveling=not args.no_leveling)
+    except HttpApiError as exc:
+        print(f"Ошибка: {exc}")
+        return 1
+    if result.lan_mode_blocked:
+        print("HTTP API заблокирован облачным режимом — включите LAN-only.")
+        return 2
+    if result.ok:
+        print("Загружено" + (" и отправлено на печать" if args.print_now else ""))
+        return 0
+    print(f"Ошибка загрузки: {result.code} {result.message}")
+    return 1
+
+
+def cmd_print(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    if not cfg.check_code:
+        print("Запуск печати требует HTTP API (LAN-only + CheckCode).")
+        return 2
+    api = HttpClient(cfg.host, cfg.serial, cfg.check_code, cfg.http_port)
+    try:
+        result = api.print_gcode(args.file, leveling=not args.no_leveling)
+    except HttpApiError as exc:
+        print(f"Ошибка: {exc}")
+        return 1
+    if result.ok:
+        print(f"Печать запущена: {args.file}")
+        return 0
+    print(f"Ошибка: {result.code} {result.message}")
+    return 1
+
+
+def cmd_job(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    if not cfg.check_code:
+        print("Управление заданием требует HTTP API (LAN-only + CheckCode).")
+        return 2
+    api = HttpClient(cfg.host, cfg.serial, cfg.check_code, cfg.http_port)
+    try:
+        result = api.control("jobCtl_cmd", jobID="", action=args.action)
+    except HttpApiError as exc:
+        print(f"Ошибка: {exc}")
+        return 1
+    print("Готово" if result.ok else f"Ошибка: {result.code} {result.message}")
+    return 0 if result.ok else 1
+
+
+def cmd_light(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    with TcpClient(cfg.host, cfg.tcp_port, cfg.timeout) as client:
+        client.led(args.on == "on")
+    print(f"Подсветка: {args.on}")
+    return 0
+
+
+def cmd_camera(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    dest = Path(args.output)
+    try:
+        camera.save_frame(cfg.host, dest, cfg.camera_port)
+    except camera.CameraError as exc:
+        print(f"Ошибка: {exc}")
+        return 1
+    print(f"Снимок сохранён: {dest} ({human_bytes(dest.stat().st_size)})")
+    return 0
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    try:
+        while True:
+            with TcpClient(cfg.host, cfg.tcp_port, cfg.timeout) as client:
+                status = client.machine_status()
+                temps = client.temperatures()
+                progress = client.job_progress()
+            nozzle = fmt_temp(temps.get("nozzle"))
+            bed = fmt_temp(temps.get("bed"))
+            state = status.get("MachineStatus", "?")
+            if progress.get("total_layers"):
+                line = (
+                    f"{state:<10} сопло {nozzle:<18} стол {bed:<16} "
+                    f"{progress['percent']:5.1f}% слой {progress['layer']}/{progress['total_layers']}"
+                )
+            else:
+                line = f"{state:<10} сопло {nozzle:<18} стол {bed:<16} печать не идёт"
+            print(f"\r{line}", end="", flush=True)
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print()
+        return 0
+    except TcpError as exc:
+        print(f"\nОшибка: {exc}")
+        return 1
+
+
+def cmd_slice(args: argparse.Namespace) -> int:
+    from ffprinter import slicer
+
+    try:
+        result = slicer.slice_model(
+            args.model,
+            out_dir=args.output_dir,
+            quality=args.quality,
+            material=args.material,
+            nozzle=args.nozzle,
+        )
+    except slicer.SliceError as exc:
+        print(f"Ошибка слайсинга: {exc}")
+        return 1
+    print(f"G-code:    {result.gcode}")
+    print(f"Слоёв:     {result.layers}")
+    print(f"Время:     {result.estimated_time}")
+    print(f"Принтер:   {result.printer_model}")
+    if args.send:
+        return cmd_upload(argparse.Namespace(
+            file=str(result.gcode),
+            print_now=args.print_now,
+            no_leveling=False,
+        ))
+    return 0
+
+
+def cmd_panel(args: argparse.Namespace) -> int:
+    from ffprinter import panel
+
+    panel.serve(args.host, args.port)
+    return 0
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    print(f"Хост: {cfg.host}")
+    for name, port in (
+        ("TCP 8899", cfg.tcp_port),
+        ("HTTP 8898", cfg.http_port),
+        ("Камера 8080", cfg.camera_port),
+    ):
+        ok = discovery._port_open(cfg.host, port, 1.5)
+        print(f"  {name:<12} {'открыт' if ok else 'закрыт'}")
+    return 0
+
+
+# --- разбор аргументов -----------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ffp",
+        description="Управление FlashForge Adventurer 5M по локальной сети",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("discover", help="найти принтер в сети")
+    p.set_defaults(func=cmd_discover)
+
+    p = sub.add_parser("probe", help="проверить порты принтера")
+    p.set_defaults(func=cmd_probe)
+
+    p = sub.add_parser("status", help="статус, температуры, прогресс")
+    p.add_argument("--json", action="store_true", help="вывести полный JSON")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("http-status", help="подробный статус через HTTP API")
+    p.set_defaults(func=cmd_http_status)
+
+    p = sub.add_parser("files", help="список файлов на принтере")
+    p.set_defaults(func=cmd_files)
+
+    p = sub.add_parser("set-code", help="сохранить CheckCode")
+    p.add_argument("code")
+    p.set_defaults(func=cmd_set_code)
+
+    p = sub.add_parser("upload", help="загрузить файл на принтер")
+    p.add_argument("file")
+    p.add_argument("--print-now", action="store_true", help="сразу начать печать")
+    p.add_argument("--no-leveling", action="store_true", help="без выравнивания стола")
+    p.set_defaults(func=cmd_upload)
+
+    p = sub.add_parser("print", help="напечатать файл, уже лежащий на принтере")
+    p.add_argument("file")
+    p.add_argument("--no-leveling", action="store_true")
+    p.set_defaults(func=cmd_print)
+
+    p = sub.add_parser("job", help="управление печатью")
+    p.add_argument("action", choices=["pause", "continue", "cancel"])
+    p.set_defaults(func=cmd_job)
+
+    p = sub.add_parser("light", help="подсветка")
+    p.add_argument("on", choices=["on", "off"])
+    p.set_defaults(func=cmd_light)
+
+    p = sub.add_parser("camera", help="снимок с камеры")
+    p.add_argument("-o", "--output", default="output/camera.jpg")
+    p.set_defaults(func=cmd_camera)
+
+    p = sub.add_parser("slice", help="нарезать модель через Flash Studio CLI")
+    p.add_argument("model", help="файл .stl / .3mf / .obj")
+    p.add_argument("-q", "--quality", default="standard",
+                   choices=["fine", "standard", "draft"])
+    p.add_argument("-m", "--material", default="pla",
+                   choices=["pla", "petg", "abs", "asa", "tpu"])
+    p.add_argument("-n", "--nozzle", default="0.4",
+                   choices=["0.25", "0.4", "0.6", "0.8"])
+    p.add_argument("-o", "--output-dir", default="output")
+    p.add_argument("--send", action="store_true", help="загрузить результат на принтер")
+    p.add_argument("--print-now", action="store_true", help="с --send сразу начать печать")
+    p.set_defaults(func=cmd_slice)
+
+    p = sub.add_parser("watch", help="потоковый мониторинг")
+    p.add_argument("-i", "--interval", type=float, default=2.0)
+    p.set_defaults(func=cmd_watch)
+
+    p = sub.add_parser("panel", help="локальная веб-панель")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8777)
+    p.set_defaults(func=cmd_panel)
+
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except TcpError as exc:
+        print(f"Ошибка TCP: {exc}")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
